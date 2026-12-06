@@ -17,6 +17,8 @@
  */
 
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <functional>
 #include <algorithm>
@@ -64,6 +66,8 @@ public:
         droid_media_colour_format_constants_init(&c);
 
         reset();
+        m_nv12Width = m_nv12Height = 0;
+        m_nv12LayoutSize = 0;
         m_yOffset = 0;
         m_requiredSize = 0;
         m_template.width = md->width;
@@ -81,6 +85,9 @@ public:
             m_cbOffset = m_template.yStride * height;
             m_crOffset = m_cbOffset + 1;
             m_template.chromaStep = 2;
+            m_nv12Width = md->width;
+            m_nv12Height = md->height;
+            m_nv12LayoutSize = 0;
         } else if (md->hal_format == c.OMX_COLOR_FormatYUV420Planar) {
             // md->height is the decoder-reported slice height. Aligning it
             // again can move the chroma planes past compact I420 buffers.
@@ -117,6 +124,67 @@ public:
                                                m_template.chromaStep));
         m_ready = true;
         return true;
+    }
+
+    static bool nv12LayoutMatches(unsigned width, unsigned height, unsigned stride, unsigned slice,
+                                  size_t size)
+    {
+        const size_t ch = (height + 1) / 2;
+        const size_t cw = (width + 1) & ~1u;
+        const size_t cb = (size_t)stride * slice;
+        if (cb + (size_t)stride * ((slice + 1) / 2) == size)
+            return true;
+        return cb + (size_t)stride * (ch - 1) + cw <= size && size <= cb + (size_t)stride * ch;
+    }
+
+    void adjustNv12ForSize(size_t size)
+    {
+        if (!m_nv12Width || !m_nv12Height || size == m_nv12LayoutSize) {
+            return;
+        }
+        m_nv12LayoutSize = size;
+        const unsigned w = m_nv12Width, h = m_nv12Height;
+        const unsigned origStride = (w + 15) & ~15u;
+        unsigned bestStride = 0, bestSlice = 0;
+        int sa = 0, sl = 0;
+        const char *env = getenv("GECKOCAMERA_DROID_NV12_ALIGN");
+        if (env && sscanf(env, "%d,%d", &sa, &sl) == 2 && sa > 0 && sl > 0) {
+            bestStride = (w + sa - 1) / sa * sa;
+            bestSlice = (h + sl - 1) / sl * sl;
+        } else if (nv12LayoutMatches(w, h, origStride, h, size)) {
+            return;
+        } else {
+            static const unsigned aligns[] = { 1, 16, 32, 64, 128, 256, 512 };
+            bool ambiguous = false;
+            for (unsigned a : aligns) {
+                for (unsigned b : aligns) {
+                    const unsigned st = (w + a - 1) / a * a;
+                    const unsigned sh = (h + b - 1) / b * b;
+                    if (!nv12LayoutMatches(w, h, st, sh, size))
+                        continue;
+                    if (bestStride && (st != bestStride || sh != bestSlice))
+                        ambiguous = true;
+                    bestStride = st;
+                    bestSlice = sh;
+                }
+            }
+            if (!bestStride || ambiguous) {
+                LOGI("NV12 " << w << "x" << h << " buffer " << size
+                     << (ambiguous ? " matches several layouts" : " matches no known layout")
+                     << ", keeping stride " << origStride);
+                return;
+            }
+        }
+        m_template.yStride = m_template.cStride = bestStride;
+        m_cbOffset = (size_t)bestStride * bestSlice;
+        m_crOffset = m_cbOffset + 1;
+        m_template.cb = reinterpret_cast<const uint8_t *>(m_cbOffset);
+        m_template.cr = reinterpret_cast<const uint8_t *>(m_crOffset);
+        m_requiredSize = requiredPlaneSize(m_crOffset, m_template.cStride,
+                                           (m_template.width + 1) / 2,
+                                           (m_template.height + 1) / 2, 2);
+        LOGI("NV12 " << w << "x" << h << " buffer " << size
+             << " bytes -> stride " << bestStride << ", slice height " << bestSlice);
     }
 
     YCbCrFrame mapYCbCr(DroidMediaCodecData *decoded) const
@@ -163,6 +231,9 @@ private:
     size_t m_cbOffset = 0;
     size_t m_crOffset = 0;
     size_t m_requiredSize = 0;
+    unsigned m_nv12Width = 0;
+    unsigned m_nv12Height = 0;
+    size_t m_nv12LayoutSize = 0;
     bool m_ready;
 };
 
@@ -834,6 +905,9 @@ void DroidVideoDecoder::error(string errorDescription)
 void DroidVideoDecoder::dataAvailable(DroidMediaCodecData *decoded)
 {
     if (m_decoderListener && m_mapper.ready()) {
+        if (decoded->data.data) {
+            m_mapper.adjustNv12ForSize(decoded->data.size);
+        }
         if (!decoded->data.data || decoded->data.size < m_mapper.requiredSize()) {
             ostringstream errorDesc;
             errorDesc << "Decoded buffer too small: " << decoded->data.size
